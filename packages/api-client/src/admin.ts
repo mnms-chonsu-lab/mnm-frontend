@@ -97,3 +97,12 @@ export type AiFeatureMetrics = { feature: string | null; calls: number; failures
 export type AiMetrics = { since: string; total: AiFeatureMetrics; features: AiFeatureMetrics[]; diff_ok_rate: number | null; diff_feedback_count: number };
 /** ADM-11 AI 호출 로그 한 줄. result_summary는 전화번호를 가린 요약 */
 export type InferenceLog = { inference_log_id: number; at: string; feature: string; model_version: string | null; input_kind: string | null; result_summary: string | null; latency_ms: number | null; error: string | null; http_status: number | null };
+
+/** ADM-10 모델 버전 한 줄 (mnm-ai schemas/model_admin.json). switchable = false면 이미지 배포가 필요해 승격 불가 */
+export type ModelVersion = { version: string; model_version: string | null; description: string | null; created_at: string | null; metrics: Record<string, number>; condition: string | null; config: Record<string, unknown>; switchable: boolean };
+/** ADM-10 모델. applied_version = AI 서버가 지금 쓰는 버전 (null = 코드 기본값) */
+export type AiModel = { feature: 'part_check' | 'behavior'; name: string; serving_version: string | null; previous_version: string | null; applied_version: string | null; versions: ModelVersion[] };
+/** ADM-10 부위 확인 대체 경로(OpenAI Vision). available = 켤 수 있는지 */
+export type ModelSettings = { part_fallback_vision: boolean; part_fallback_available: boolean };
+/** ADM-10 모델 목록. registry.status = unavailable이면 MLflow 연결 안 됨 (versions 비어 있음) */
+export type ModelsResult = { registry: { status: 'ok' | 'unavailable'; reason: string | null }; models: AiModel[]; settings: ModelSettings };
