@@ -1,8 +1,8 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import {
-  api, ApiError, apiReady, logout, qs, setMocks,
-  type AdminDelivery, type AdminUser, type AdminUserRow, type AiMetrics, type AuditLog, type EtlJob, type EtlJobName, type EtlRun, type InferenceLog, type Guide, type GuideContent, type GuideKind, type GuideStatus, type Health, type HealthStatus,
-  type Inbox, type Me, type Org, type OrgType, type Page as ApiPage, type Role, type TodayMetrics, type UserStatus,
+  api, ApiError, logout, qs, setMocks,
+  type AdminDelivery, type AdminUser, type AiModel, type AdminUserRow, type AiMetrics, type AuditLog, type EtlJob, type EtlJobName, type EtlRun, type InferenceLog, type Guide, type GuideContent, type GuideKind, type GuideStatus, type Health, type HealthStatus,
+  type Inbox, type Me, type ModelsResult, type Org, type OrgType, type Page as ApiPage, type Role, type TodayMetrics, type UserStatus,
 } from '@mnm/api-client';
 import { adminMocks } from '@mnm/mocks';
 import {
@@ -75,8 +75,6 @@ const TempPw = ({ title, loginId, pw, onClose }: { title: string; loginId: strin
   </Modal>
 );
 
-/** 아직 서버 API가 없는 부분 표시 */
-const Sample = ({ what }: { what: string }) => (apiReady ? <Info tone="w">{what}는 아직 서버에 연결하지 않았어요. 아래는 예시예요.</Info> : null);
 const pct = (r: number | null | undefined) => (r == null ? '-' : (r * 100).toFixed(1) + '%');
 const sec = (ms: number | null | undefined) => (ms == null ? '-' : (ms / 1000).toFixed(1) + 's');
 /** 기간 칩: [이름, 며칠] (null = 전체 기간) */
@@ -636,7 +634,7 @@ function AS06() {
   );
 }
 
-/* ---------- A-S07 모델·AI 로그 (ADM-11. ADM-10 모델 관리는 서버 API 없음) ---------- */
+/* ---------- A-S07 모델·AI 로그 (ADM-10 모델 관리 · ADM-11 AI 지표·로그) ---------- */
 const FEATURES: [string, string][] = [['', '전체 기능'], ['stt', '음성 인식'], ['route', '라우터 LLM'], ['part_check', '부위 일치'], ['behavior', '행동 인식'], ['guide', '안내 문구'], ['summary', '요약']];
 const FEATURE_NAME = Object.fromEntries(FEATURES) as Record<string, string>;
 
@@ -669,25 +667,126 @@ function AS07() {
         />
       )}
       {logs.more && <Btn v="t" onClick={logs.more}>더 보기</Btn>}
-      <b>모델 관리</b>
-      <Sample what="모델 목록·승격·되돌리기(ADM-10)" />
-      <Tbl
-        head={['모델', '운영 버전', '지표', '통과 기준', '후보', '']}
-        rows={[
-          ['부위 일치 (SigLIP 2)', 'v1 · 26.11.10', 'Acc 0.938 · F1 0.930', 'Acc ≥ 0.85', 'v2 Acc 0.951', <><u>승격</u> · <u>되돌리기</u></>],
-          ['행동 인식 (YOLO11s)', 'v1 · 26.11.08', 'Macro F1 0.857', '클래스별 P·R ≥ 0.8', '-', '-'],
-        ]}
-      />
-      <Card><span>부위 일치 대체 경로 (OpenAI Vision) · 현재 <b>꺼짐</b> <u>켜기</u></span></Card>
+      <Models />
     </Page>
   );
 }
 
+/* ADM-10 모델 관리: AI 서버가 MLflow에서 읽은 값만 보여 준다 (예시 값 없음) */
+const MODEL_NAME: Record<AiModel['feature'], string> = { part_check: '부위 일치 (SigLIP 2)', behavior: '행동 인식 (YOLO11s)' };
+/** 화면에 보일 지표 [키, 이름]. 키는 mnm-ai mlops/serving README "모델 관리" */
+const MODEL_METRICS: Record<AiModel['feature'], [string, string][]> = {
+  part_check: [['eval405_pass_rate_requested_part', '맞는 부위 통과'], ['eval405_false_pass_rate_other_part', '다른 부위 잘못 통과']],
+  behavior: [['test_macro_f1', 'Macro F1']],
+};
+const MODEL_PASS: Record<AiModel['feature'], string> = { part_check: '정확도 ≥ 0.85', behavior: '클래스별 P·R ≥ 0.8' };
+const REGISTRY_DOWN: Record<string, string> = { not_configured: 'AI 서버에 MLflow 주소가 없어요', registry_unavailable: 'MLflow에 닿지 않아요', registry_error: 'MLflow가 오류를 돌려줬어요' };
+const ver = (v: string | null) => (v ? 'v' + v : '-');
+
+/** 바꾸기 전 확인 창. 열 때마다 새로 만들어 이전 오류 문구가 남지 않는다 */
+type Ask = { title: string; body: string; ok: string; send: () => Promise<unknown> };
+function Confirm({ ask, onClose, onDone }: { ask: Ask; onClose: () => void; onDone: () => void }) {
+  const f = useAuthForm(async () => {
+    await ask.send();
+    onDone();
+  }, errText);
+  return (
+    <Modal onClose={onClose}>
+      <H>{ask.title}</H>
+      <P>{ask.body}</P>
+      <Err>{f.err._}</Err>
+      <Row>
+        <Btn v="s" onClick={onClose}>취소</Btn>
+        <Btn onClick={() => f.submit()} disabled={f.busy}>{f.busy ? '바꾸는 중…' : ask.ok}</Btn>
+      </Row>
+    </Modal>
+  );
+}
+
+function Models() {
+  const q = useApi<ModelsResult>('/api/admin/models');
+  const [ask, setAsk] = useState<Ask>();
+  const d = q.data;
+  const down = d?.registry.status === 'unavailable';
+  const metrics = (m: AiModel, v: AiModel['versions'][number]) =>
+    MODEL_METRICS[m.feature].filter(([k]) => v.metrics[k] != null).map(([k, n]) => `${n} ${v.metrics[k].toFixed(3)}`).join(' · ') || '-';
+  const conditions = (m: AiModel) => [...new Set(m.versions.map((v) => v.condition).filter(Boolean))].join(' · ');
+  const promote = (m: AiModel, version: string) => setAsk({
+    title: `${MODEL_NAME[m.feature]} 승격`,
+    body: `운영 버전을 ${ver(m.serving_version)}에서 v${version}로 바꿔요. 다음 요청부터 바로 바뀌고, 지금 버전은 되돌리기 대상으로 남아요.`,
+    ok: '승격',
+    send: () => api(`/api/admin/models/${m.feature}/promote`, { method: 'POST', body: { version } }),
+  });
+  const rollback = (m: AiModel) => setAsk({
+    title: `${MODEL_NAME[m.feature]} 되돌리기`,
+    body: `운영 버전을 ${ver(m.serving_version)}에서 직전 버전 ${ver(m.previous_version)}로 되돌려요. 다음 요청부터 바로 바뀌어요.`,
+    ok: '되돌리기',
+    send: () => api(`/api/admin/models/${m.feature}/rollback`, { method: 'POST' }),
+  });
+  const fallback = (on: boolean) => setAsk({
+    title: `부위 일치 대체 경로 ${on ? '켜기' : '끄기'}`,
+    body: on ? '부위 일치 사진을 OpenAI Vision으로도 다시 확인해요. AI 서버를 다시 켜도 유지돼요.' : '부위 일치를 SigLIP 2만으로 확인해요. AI 서버를 다시 켜도 유지돼요.',
+    ok: on ? '켜기' : '끄기',
+    send: () => api('/api/admin/models/settings', { method: 'PUT', body: { part_fallback_vision: on } }),
+  });
+  const fb = d?.settings;
+  return (
+    <>
+      <b>모델 관리</b>
+      <Status q={q} />
+      {down && (
+        <Info tone="w">
+          MLflow 연결 안 됨 · {REGISTRY_DOWN[d.registry.reason ?? ''] ?? d.registry.reason}. 버전·지표를 불러올 수 없어 승격·되돌리기·대체 경로 바꾸기를 할 수 없어요. AI 서버는 지금 설정 그대로 돌아가요.
+        </Info>
+      )}
+      {d?.models.map((m) => (
+        <Card key={m.feature}>
+          <Row>
+            <b>{MODEL_NAME[m.feature] ?? m.name}</b>
+            <Muted>
+              운영 {ver(m.serving_version)}
+              {m.applied_version !== m.serving_version && ` · AI 서버 적용 ${m.applied_version ? 'v' + m.applied_version : '기본 설정'}`} · 통과 기준 {MODEL_PASS[m.feature]}
+            </Muted>
+            {!down && m.previous_version && <Btn v="s" onClick={() => rollback(m)}>되돌리기 ({ver(m.previous_version)})</Btn>}
+          </Row>
+          {m.versions.length > 0 ? (
+            <>
+              <Tbl
+                head={['버전', '지표', '상태', '']}
+                rows={m.versions.map((v) => [
+                  `v${v.version}${v.model_version ? ' · ' + v.model_version : ''}`,
+                  metrics(m, v),
+                  v.version === m.serving_version ? <b>운영 중</b> : v.version === m.previous_version ? '직전' : '후보',
+                  v.version === m.serving_version ? '' : v.switchable ? <Btn v="t" onClick={() => promote(m, v.version)}>승격</Btn> : <Muted>배포 필요</Muted>,
+                ])}
+              />
+              {conditions(m) && <Muted>지표 측정 조건: {conditions(m)}</Muted>}
+            </>
+          ) : (
+            !down && <Muted>MLflow에 등록된 버전이 없어요.</Muted>
+          )}
+        </Card>
+      ))}
+      {fb && (
+        <Card>
+          <Row>
+            <span>부위 일치 대체 경로 (OpenAI Vision) · 현재 <b>{fb.part_fallback_vision ? '켜짐' : '꺼짐'}</b></span>
+            {!down && (fb.part_fallback_vision || fb.part_fallback_available) && <Btn v="s" onClick={() => fallback(!fb.part_fallback_vision)}>{fb.part_fallback_vision ? '끄기' : '켜기'}</Btn>}
+          </Row>
+          {!fb.part_fallback_vision && !fb.part_fallback_available && <Muted>AI 서버에 OpenAI 키가 없어 켤 수 없어요.</Muted>}
+        </Card>
+      )}
+      {ask && <Confirm ask={ask} onClose={() => setAsk(undefined)} onDone={() => (setAsk(undefined), q.reload())} />}
+    </>
+  );
+}
+
 /* ---------- A-S08 감사 로그 (ADM-12) ---------- */
-const ACTIONS: [string, string][] = [['전체 행위', ''], ['열람', 'view'], ['만들기', 'create'], ['수정', 'update'], ['게시', 'publish'], ['비밀번호 초기화', 'password_reset'], ['알림 재발송', 'nudge'], ['다시 보내기', 'retry'], ['수집 요청', 'run']];
+const ACTIONS: [string, string][] = [['전체 행위', ''], ['열람', 'view'], ['만들기', 'create'], ['수정', 'update'], ['게시', 'publish'], ['비밀번호 초기화', 'password_reset'], ['알림 재발송', 'nudge'], ['다시 보내기', 'retry'], ['수집 요청', 'run'], ['승격', 'promote'], ['되돌리기', 'rollback'], ['켜기', 'enable'], ['끄기', 'disable']];
 const ACTION_NAME = Object.fromEntries(ACTIONS.map(([n, k]) => [k, n]));
 const TARGET: Record<string, string> = {
   user: '사용자', receiver_org: '접수 기관', biosecurity_rule: '안내 문구', delivery: '접수 기록', form6: '6개 항목', history_report: '이력 신고서', farm: '농가',
+  model_part_check: '부위 일치 모델', model_behavior: '행동 인식 모델', part_fallback: '부위 일치 대체 경로',
 };
 
 function AS08() {
